@@ -6,3 +6,10 @@ __pycache__/
 outputs/
 watch_folder/
 wandb/
+envs/
+.cache/
+models/pretrained/
+third_party/
+data/experiments/
+data/datasets/
+myDocs/

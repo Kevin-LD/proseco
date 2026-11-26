@@ -59,6 +59,24 @@ def get_num_transfer_tokens(block_mask_index: torch.Tensor, steps: int) -> torch
     return num_transfer_tokens
 
 
+def get_corrector_steps(steps_per_block, every_n_steps, schedule='periodic'):
+    """Return one-based correction slots within a fixed-length block.
+
+    Early/late move the periodic schedule's number of loops to the beginning/end
+    of each block, retaining the same maximum number of corrector forwards.
+    """
+    if steps_per_block <= 0 or every_n_steps <= 0:
+        raise ValueError('Unmasking steps and correction frequency must be positive')
+    if schedule == 'periodic':
+        return tuple(range(every_n_steps, steps_per_block + 1, every_n_steps))
+    count = steps_per_block // every_n_steps
+    if schedule == 'early':
+        return tuple(range(1, count + 1))
+    if schedule == 'late':
+        return tuple(range(steps_per_block - count + 1, steps_per_block + 1))
+    raise ValueError(f'Unknown corrector schedule: {schedule}')
+
+
 @torch.no_grad()
 def generate(
     model,
@@ -76,6 +94,8 @@ def generate(
     tokenizer=None,
     disable_pbar=True,
     save_intermediate_outputs=False,
+    corrector_schedule='periodic',
+    detailed_trace=False,
 ):
     """Semi-autoregressive masked diffusion generation with corrector refinement.
 
@@ -100,7 +120,8 @@ def generate(
             instead of the fixed-schedule top-k strategy.
         max_corrector_steps_per_loop: Maximum corrector (fixed-point) iterations
             per generation step. Set to 0 to disable the corrector.
-        apply_corrector_every_n_steps: Run the corrector every N predictor steps.
+        apply_corrector_every_n_steps: Run the corrector every N predictor steps
+            for periodic sampling. Early/late use the same loop count per block.
         early_eos_stopping: If True, halt generation when the last position in a
             block is EOS for every batch element, and fill remaining masks with
             EOS.
@@ -108,6 +129,13 @@ def generate(
         disable_pbar: If True, suppress the progress bar.
         save_intermediate_outputs: If True, record the sequence state after each
             step.
+        corrector_schedule: 'periodic' (default), 'early', or 'late', relative to
+            the unmasking steps in each block. Corrections run after predictor
+            logits and before committing the current step's tokens.
+        detailed_trace: Record JSON-compatible token states around each predictor,
+            corrector forward and commitment, with greedy predictor candidates.
+            Takes precedence over save_intermediate_outputs. Adds CPU transfers;
+            not for timing.
 
     Returns:
         Tuple of ``(x, metrics, intermediate_outputs)`` where
@@ -116,8 +144,18 @@ def generate(
         - **metrics**: ``dict`` with keys ``'predictor_nfe'``,
           ``'corrector_nfe'``, ``'total_nfe'``.
         - **intermediate_outputs**: ``list[dict]`` (empty when
-          ``save_intermediate_outputs`` is False).
+          both recording flags are False).
     """
+    if gen_length <= 0 or block_length <= 0 or gen_length % block_length:
+        raise ValueError('Generation length must be a positive multiple of block length')
+    num_blocks = gen_length // block_length
+    if steps <= 0 or steps % num_blocks:
+        raise ValueError(f'steps ({steps}) must be positive and divisible by num_blocks ({num_blocks})')
+    steps_per_block = steps // num_blocks
+    correction_steps = get_corrector_steps(steps_per_block, apply_corrector_every_n_steps, corrector_schedule)
+    if corrector_schedule != 'periodic' and threshold is not None:
+        raise ValueError('Early/late schedules require fixed-count unmasking (threshold=None)')
+
     prompt_len = prompt.shape[1]
     batch_size = prompt.shape[0]
 
@@ -126,15 +164,6 @@ def generate(
         (batch_size, prompt_len + gen_length), mask_id, dtype=torch.long,
     ).to(model.device)
     x[:, :prompt_len] = prompt.clone()
-
-    assert gen_length % block_length == 0
-    num_blocks = gen_length // block_length
-
-    if steps % num_blocks != 0:
-        raise ValueError(
-            f"steps ({steps}) must be divisible by num_blocks ({num_blocks})"
-        )
-    steps_per_block = steps // num_blocks
 
     predictor_nfe = 0
     corrector_nfe = 0
@@ -155,9 +184,9 @@ def generate(
         active_region_start = prompt_len
 
         step = 0
-        applied_corrector = False
 
         while True:
+            applied_corrector = False
             # --- Predictor step ---
             predictor_nfe += 1
             total_nfe += 1
@@ -168,9 +197,23 @@ def generate(
             # Ignore mask positions beyond the current block boundary
             global_mask[:, block_end:] = False
             active_mask = global_mask[:, active_region_start:block_end]
+            if detailed_trace:
+                trace = {
+                    'block_idx': block_idx, 'step': step + 1,
+                    'block_start': block_start - prompt_len, 'block_end': block_end - prompt_len,
+                    'before_ids': x[:, prompt_len:block_end].detach().cpu().tolist(),
+                    'masked_before': active_mask.detach().cpu().tolist(),
+                    'predictor_candidates': logits[:, prompt_len:block_end].argmax(-1).detach().cpu().tolist(),
+                    'corrector_iterations': [],
+                }
 
             # --- Corrector steps (fixed-point iteration) ---
-            if (step + 1) % apply_corrector_every_n_steps == 0:
+            # Keep modulo triggering for the legacy threshold sampler, whose
+            # actual number of unmasking iterations can exceed steps_per_block.
+            apply_corrector = ((step + 1) % apply_corrector_every_n_steps == 0
+                               if corrector_schedule == 'periodic'
+                               else step + 1 in correction_steps)
+            if apply_corrector:
                 corrector_step = 0
 
                 if max_corrector_steps_per_loop > 0:
@@ -197,10 +240,16 @@ def generate(
                         corrector_nfe=corrector_nfe,
                         total_nfe=total_nfe,
                     )
+                    if detailed_trace:
+                        correction_trace = {'iteration': corrector_step,
+                                            'input_ids': corrector_x[:, prompt_len:].detach().cpu().tolist()}
                     corrector_logits = model(corrector_x).logits[
                         :, active_region_start:block_end
                     ]
                     corrected_tokens = torch.argmax(corrector_logits, dim=-1)
+                    if detailed_trace:
+                        correction_trace['output_active_ids'] = corrected_tokens.detach().cpu().tolist()
+                        trace['corrector_iterations'].append(correction_trace)
 
                     if torch.allclose(
                         corrector_x[:, active_region_start:block_end],
@@ -229,6 +278,15 @@ def generate(
             )
             x[transfer_index] = x0[transfer_index]
             step += 1
+            if detailed_trace:
+                trace.update({
+                    'applied_corrector': applied_corrector,
+                    'committed_positions': [torch.where(row[prompt_len:block_end])[0].detach().cpu().tolist()
+                                            for row in transfer_index],
+                    'after_ids': x[:, prompt_len:block_end].detach().cpu().tolist(),
+                    'nfe': {'predictor_nfe': predictor_nfe, 'corrector_nfe': corrector_nfe, 'total_nfe': total_nfe},
+                })
+                intermediate_outputs.append(trace)
 
             block_pbar.set_postfix(
                 predictor_nfe=predictor_nfe,
@@ -236,8 +294,9 @@ def generate(
                 total_nfe=total_nfe,
             )
 
-            if save_intermediate_outputs:
+            if save_intermediate_outputs and not detailed_trace:
                 intermediate_outputs.append({
+                    "block_idx": block_idx,
                     "step": step,
                     "applied_corrector": applied_corrector,
                     "output": x[:, prompt_len:block_end].detach().cpu(),

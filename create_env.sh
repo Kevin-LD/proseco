@@ -1,21 +1,37 @@
 #!/bin/bash
 set -euo pipefail
 
-ENV_NAME="proseco"
+PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+PROFILE="${1:-llada}"
+if [[ "${PROFILE}" == "llada" ]]; then
+    exec bash "${PROJECT_ROOT}/scripts/install_llada_env.sh"
+elif [[ "${PROFILE}" != "full" ]]; then
+    echo "Usage: $0 [llada|full]" >&2
+    exit 2
+fi
+ENV_PREFIX="${PROJECT_ROOT}/envs/proseco"
+CONDA_MANAGER="${CONDA_EXE:-/inspire/hdd/global_user/ky26466/.tools/miniconda3/bin/conda}"
 PYTHON_VERSION="3.12.3"
 
-echo "=== Creating conda environment: ${ENV_NAME} ==="
-# Swapped cuda-nvcc for cuda-toolkit to get the full runtime libraries
-#conda create -y -n "${ENV_NAME}" \
-#    -c nvidia -c conda-forge -c defaults \
-#    python="${PYTHON_VERSION}" \
-#    cuda-toolkit=12.9 \
-#    ipykernel=6.29.5 \
-#    pip
+if [[ ! -x "${CONDA_MANAGER}" ]]; then
+    echo "Conda executable not found: ${CONDA_MANAGER}" >&2
+    exit 1
+fi
+
+echo "=== Preparing conda environment: ${ENV_PREFIX} ==="
+if [[ ! -d "${ENV_PREFIX}/conda-meta" ]]; then
+    "${CONDA_MANAGER}" create -y --prefix "${ENV_PREFIX}" \
+        -c nvidia -c conda-forge \
+        -c http://nexus.sii.shaipower.online/repository/anaconda/pkgs/main \
+        python="${PYTHON_VERSION}" \
+        cuda-toolkit=12.9 \
+        ipykernel=6.29.5 \
+        pip
+fi
 
 echo "=== Activating environment ==="
-eval "$(conda shell.bash hook)"
-conda activate "${ENV_NAME}"
+eval "$("${CONDA_MANAGER}" shell.bash hook)"
+conda activate "${ENV_PREFIX}"
 
 echo "=== Configuring persistent environment variables ==="
 # This ensures CUDA_HOME and LD_LIBRARY_PATH are set every time you activate this env
@@ -42,7 +58,7 @@ EOF
 source "${CONDA_PREFIX}/etc/conda/activate.d/env_vars.sh"
 
 echo "=== Installing pip packages ==="
-pip install \
+python -m pip install \
     torch==2.8.0 \
     torchvision==0.23.0 \
     torchmetrics==1.8.1 \
@@ -93,7 +109,7 @@ pip install \
     pytz==2026.1.post1
 
 # Installing nemo_skills 0.7.0 (required for llada/eval_llada.py)
-pip install "git+https://github.com/NVIDIA-NeMo/Skills.git@da85a881d972e6fec847b90cf553a0bf9bf10638"
+python -m pip install "git+https://github.com/NVIDIA-NeMo/Skills.git@da85a881d972e6fec847b90cf553a0bf9bf10638"
 
 echo "=== Installing CUDA extension packages (require torch at build time) ==="
 
@@ -102,16 +118,16 @@ mkdir -p "${CONDA_PREFIX}/tmp"
 export TMPDIR="${CONDA_PREFIX}/tmp"
 
 # Install FlashAttention
-pip install flash-attn==2.7.3 --no-build-isolation --no-cache-dir
+python -m pip install flash-attn==2.7.3 --no-build-isolation --no-cache-dir
 
 # Install compatible causal-conv1d (v1.4.0) and Mamba (v2.2.4) versions
-pip install "causal-conv1d @ git+https://github.com/Dao-AILab/causal-conv1d.git@v1.4.0" --no-build-isolation --no-cache-dir
-pip install git+https://github.com/state-spaces/mamba.git@v2.2.4 --no-build-isolation --no-cache-dir
+python -m pip install "causal-conv1d @ git+https://github.com/Dao-AILab/causal-conv1d.git@v1.4.0" --no-build-isolation --no-cache-dir
+python -m pip install git+https://github.com/state-spaces/mamba.git@v2.2.4 --no-build-isolation --no-cache-dir
 
 echo "=== Cleaning up temporary build files ==="
 rm -rf "${CONDA_PREFIX}/tmp"
 unset TMPDIR
 
-echo "=== Environment '${ENV_NAME}' is ready ==="
-echo "Activate with: conda activate ${ENV_NAME}"
+echo "=== Environment '${ENV_PREFIX}' is ready ==="
+echo "Activate with: source \"${PROJECT_ROOT}/setup_env.sh\""
 

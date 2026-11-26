@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "data": {"seed": 42, "dev_count": 20},
+  "seed": 42,
+  "warmup_runs": 1,
+  "generation": {
+    "gen_length": 1024,
+    "block_length": 32,
+    "steps": 256,
+    "max_corrector_steps_per_loop": 1,
+    "temperature": 0.0,
+    "remasking": "low_confidence",
+    "threshold": null,
+    "apply_corrector_every_n_steps": 4,
+    "early_eos_stopping": true
+  },
+  "configurations": {
+    "periodic_256_64": {"corrector_schedule": "periodic"},
+    "early_256_64": {"corrector_schedule": "early"},
+    "late_256_64": {"corrector_schedule": "late"}
+  }
+}
